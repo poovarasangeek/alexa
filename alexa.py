@@ -7,9 +7,9 @@ Features:
 - openWakeWord wake word + voice/beep acknowledgment
 - Follow-up window: chained commands without repeating the wake word
 - Silero VAD with RMS fallback
-- Faster-Whisper STT (distil-small.en)
+- NVIDIA Parakeet TDT 0.6B STT via onnx-asr
 - Piper TTS (markdown symbols stripped before speech)
-- llama.cpp server (OpenAI-compatible API) with Qwen2.5-1.5B-Instruct Q4_K_M
+- llama.cpp server (OpenAI-compatible API) with LFM2.5-1.2B-Instruct-Q4_K_M.gguf
 - Regex intent fast path
 - Long-term memory (SQLite FTS5) + persistent chat history
 - RAG knowledge base over your personal text notes
@@ -17,13 +17,12 @@ Features:
 - NO barge-in (by design)
 
 Start the LLM server first:
-    llama-server -m ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+    llama-server -m ~/models/LFM2.5-1.2B-Instruct-Q4_K_M.gguf \
         -c 4096 -t 8 --host 127.0.0.1 --port 8080
 
 Usage:
     python alexa.py
 """
-
 from __future__ import annotations
 
 import os
@@ -56,13 +55,10 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", message=".*CUDAExecutionProvider.*")
 
-
 # ============================================================
 # CONFIG
 # ============================================================
-
 ASSISTANT_NAME = "alexa"
-
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 1280  # 80ms chunks @ 16kHz
 
@@ -74,21 +70,18 @@ ENABLE_SILERO_VAD = True
 SILERO_THRESHOLD = 0.55
 SILERO_MIN_RMS = 120
 RMS_SPEECH_THRESHOLD = 900
-
 VAD_MAX_SECONDS = 8
 VAD_MIN_SPEECH_SECONDS = 0.5
-VAD_SILENCE_DURATION = 0.35
+VAD_SILENCE_DURATION = 0.5
 VAD_NO_SPEECH_TIMEOUT = 5.0
 
 # --- Debug / UI ---
 DEBUG_AUDIO = False
 VISUAL_UI = False
 
-# --- STT ---
-# distil-small.en: faster and more accurate than base.en on CPU.
-# faster-whisper downloads it automatically on first run.
-FAST_WHISPER_MODEL = "distil-small.en"
-FAST_WHISPER_COMPUTE = "int8"
+# --- STT (NVIDIA Parakeet TDT via onnx-asr) ---
+PARAKEET_MODEL = "nemo-parakeet-tdt-0.6b-v2"
+STT_MIN_AUDIO_SECONDS = 0.3  # ignore clips shorter than this
 
 # --- TTS (Piper only) ---
 PIPER_MODEL = os.path.join(
@@ -103,26 +96,19 @@ WAKEWORD_MODEL = os.path.join(
     "wakeword",
     "alexa_v0.1.onnx"
 )
-
-WAKEWORD_THRESHOLD = 0.20  # lower = easier wake, more false wakes
+WAKEWORD_THRESHOLD = 0.15  # lower = easier wake, more false wakes
 WAKEWORD_CONFIRM_FRAMES = 3
-WAKEWORD_MIN_RMS = 250
-
+WAKEWORD_MIN_RMS = 200
 WAKE_WORDS = [
     "alexa",
 ]
 
 # --- llama.cpp server (OpenAI-compatible API) ---
-# Start the brain first:
-#   llama-server -m ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf \
-#       -c 4096 -t 8 --host 127.0.0.1 --port 8080
 LLM_URL = os.getenv(
     "ALEXA_LLM_URL",
     "http://localhost:8080/v1/chat/completions"
 )
-
-# llama.cpp serves one loaded model; this name is just a label.
-LLM_MODEL = os.getenv("ALEXA_LLM_MODEL", "qwen2.5-1.5b-instruct-q4_k_m")
+LLM_MODEL = os.getenv("ALEXA_LLM_MODEL", "LFM2.5-1.2B-Instruct-Q4_K_M")
 
 MEMORY_ENABLED = True
 MEMORY_LIMIT = 3
@@ -134,45 +120,45 @@ RAG_TOP_K = 3
 
 # --- Wake acknowledgment + follow-up session ---
 WAKE_ACK_MODE = "voice"            # "voice" | "beep" | "none"
-FOLLOWUP_WINDOW_SECONDS = 6.0      
-FOLLOWUP_GUARD_SECONDS = 0.8       
+FOLLOWUP_WINDOW_SECONDS = 6.0
+FOLLOWUP_GUARD_SECONDS = 0.8
 
-def get_girlfriend_greeting():
-    """Returns a sweet greeting. Long on first wake, short on subsequent wakes."""
+
+def get_greeting():
+    """Professional greeting. Long on first wake, short on subsequent wakes."""
     global _session_wake_count
     _session_wake_count += 1
-    
-    # First wake of the session gets the special time-aware greeting
+
+    # First wake of the session gets a time-aware greeting
     if _session_wake_count == 1:
         hour = datetime.datetime.now().hour
         if 5 <= hour < 12:
-            return "Good morning, babe! I'm right here for you."
+            return "Good morning. How can I help you today?"
         elif 12 <= hour < 17:
-            return "Good afternoon, love! How can I help you today?"
+            return "Good afternoon. What can I do for you?"
         elif 17 <= hour < 21:
-            return "Good evening, sweetheart! I'm so glad you're back."
+            return "Good evening. How may I assist you?"
         else:
-            return "Hey love, still up? Don't stay up too late, okay? I'm always here for you."
-    
-    # Subsequent wakes get short, sweet acknowledgments so it doesn't get repetitive
+            return "Hello. How can I help you?"
+
+    # Subsequent wakes get short acknowledgments so it doesn't get repetitive
     short_phrases = [
-        "Yes, love?",
-        "I'm here, babe.",
-        "What do you need, sweetheart?",
-        "Always here for you.",
-        "Yes, honey?"
+        "Yes?",
+        "I'm listening.",
+        "How can I help?",
+        "Go ahead.",
+        "Yes, what do you need?",
     ]
     return random.choice(short_phrases)
 
-# --- Memory ---
-CHAT_HISTORY_SESSION = 10          # messages kept in RAM
-CHAT_HISTORY_LOAD = 10             # messages reloaded after restart
 
+# --- Memory ---
+CHAT_HISTORY_SESSION = 5 #was 10          # messages kept in RAM
+CHAT_HISTORY_LOAD = 3 #was 10             # messages reloaded after restart
 
 # ============================================================
 # GLOBAL STATE
 # ============================================================
-
 _session_wake_count = 0
 _conversation_history = []
 
@@ -184,11 +170,9 @@ state = {
     "recording": False,
 }
 
-
 # ============================================================
 # OPTIONAL IMPORT FLAGS
 # ============================================================
-
 HAVE_TORCH = False
 if ENABLE_SILERO_VAD:
     try:
@@ -197,12 +181,12 @@ if ENABLE_SILERO_VAD:
     except Exception:
         HAVE_TORCH = False
 
-HAVE_FASTER_WHISPER = False
+HAVE_ONNX_ASR = False
 try:
-    from faster_whisper import WhisperModel
-    HAVE_FASTER_WHISPER = True
+    import onnx_asr
+    HAVE_ONNX_ASR = True
 except Exception:
-    HAVE_FASTER_WHISPER = False
+    HAVE_ONNX_ASR = False
 
 HAVE_PIPER = False
 try:
@@ -219,11 +203,9 @@ if os.path.exists(WAKEWORD_MODEL):
     except Exception:
         HAVE_OPENWAKEWORD = False
 
-
 # ============================================================
 # VISUAL UI
 # ============================================================
-
 class VisualUI:
     """
     Very lightweight terminal UI.
@@ -238,10 +220,8 @@ class VisualUI:
     def update(self, new_state: str, text: str = ""):
         self.state = new_state
         self.text = text
-
         if not self.enabled:
             return
-
         self.render()
 
     def render(self):
@@ -252,20 +232,16 @@ class VisualUI:
             "thinking": "◐",
             "speaking": "◉",
         }
-
         orb = orbs.get(self.state, "◇")
-
         try:
             sys.stdout.write("\033[2J\033[H")
             print()
             print(f"        {orb}  {ASSISTANT_NAME.upper()}")
             print(f"        state: {self.state.upper()}")
             print()
-
             if self.text:
                 print(f"        > {self.text}")
-                print()
-
+            print()
             sys.stdout.flush()
         except Exception:
             pass
@@ -273,11 +249,9 @@ class VisualUI:
 
 ui = VisualUI(VISUAL_UI)
 
-
 # ============================================================
 # LONG TERM MEMORY
 # ============================================================
-
 class Memory:
     """
     Local long-term memory + persistent chat log.
@@ -298,7 +272,6 @@ class Memory:
                 db_path,
                 check_same_thread=False,
             )
-
             with self.lock:
                 try:
                     self.conn.execute(
@@ -315,7 +288,6 @@ class Memory:
                         )
                         """
                     )
-
                 self.conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS chat(
@@ -326,9 +298,7 @@ class Memory:
                     )
                     """
                 )
-
                 self.conn.commit()
-
         except Exception as e:
             print("Memory initialization error:", e)
             self.enabled = False
@@ -336,11 +306,9 @@ class Memory:
     def log_chat(self, role: str, content: str):
         if not self.enabled or not self.conn:
             return
-
         content = str(content).strip()
         if not content:
             return
-
         try:
             with self.lock:
                 self.conn.execute(
@@ -359,25 +327,22 @@ class Memory:
     def load_chat(self, limit: int = 6) -> list:
         if not self.enabled or not self.conn:
             return []
-
         try:
             with self.lock:
                 rows = self.conn.execute(
                     "SELECT role, content FROM chat ORDER BY id DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
-                return [{"role": r, "content": c} for r, c in reversed(rows)]
+            return [{"role": r, "content": c} for r, c in reversed(rows)]
         except Exception:
             return []
 
     def add(self, text: str):
         if not self.enabled or not self.conn:
             return
-
         text = text.strip()
         if not text:
             return
-
         try:
             with self.lock:
                 if self.fts:
@@ -397,11 +362,9 @@ class Memory:
     def search(self, query: str, limit: int = 3) -> list:
         if not self.enabled or not self.conn:
             return []
-
         terms = re.findall(r"[a-zA-Z0-9]{3,}", query.lower())[:6]
         if not terms:
             return []
-
         try:
             with self.lock:
                 if self.fts:
@@ -420,7 +383,6 @@ class Memory:
                         return [row[0] for row in rows]
                     except Exception:
                         pass
-
                 term = terms[0]
                 rows = self.conn.execute(
                     """
@@ -440,7 +402,6 @@ class Memory:
     def recent(self, limit: int = 3) -> list:
         if not self.enabled or not self.conn:
             return []
-
         try:
             with self.lock:
                 if self.fts:
@@ -463,7 +424,7 @@ class Memory:
                         """,
                         (limit,),
                     ).fetchall()
-                return [row[0] for row in rows]
+            return [row[0] for row in rows]
         except Exception as e:
             print("Memory recent error:", e)
             return []
@@ -471,7 +432,6 @@ class Memory:
     def clear(self):
         if not self.enabled or not self.conn:
             return
-
         try:
             with self.lock:
                 self.conn.execute("DELETE FROM memory")
@@ -482,11 +442,9 @@ class Memory:
 
 memory = Memory(MEMORY_DB)
 
-
 # ============================================================
 # RAG KNOWLEDGE BASE (personal text notes)
 # ============================================================
-
 class KnowledgeBase:
     """
     Simple RAG over your personal notes.
@@ -506,10 +464,8 @@ class KnowledgeBase:
         try:
             os.makedirs(directory, exist_ok=True)
             self.conn = sqlite3.connect(MEMORY_DB, check_same_thread=False)
-
             with self.lock:
                 self.conn.execute("DROP TABLE IF EXISTS kb")
-
                 try:
                     self.conn.execute(
                         "CREATE VIRTUAL TABLE kb USING fts5(chunk)"
@@ -524,21 +480,16 @@ class KnowledgeBase:
                 for fname in sorted(os.listdir(directory)):
                     if not fname.lower().endswith((".txt", ".md")):
                         continue
-
                     path = os.path.join(directory, fname)
                     with open(path, encoding="utf-8", errors="ignore") as f:
                         content = f.read()
-
                     for chunk in self._chunk(content):
                         self.conn.execute(
                             "INSERT INTO kb(chunk) VALUES (?)", (chunk,)
                         )
                         count += 1
-
                 self.conn.commit()
-
             print(f"Knowledge base: {count} chunks indexed from {directory}")
-
         except Exception as e:
             print("Knowledge base error:", e)
             self.enabled = False
@@ -557,11 +508,9 @@ class KnowledgeBase:
     def search(self, query: str, limit: int = 3):
         if not self.enabled or not self.conn:
             return []
-
         terms = re.findall(r"[a-zA-Z0-9]{3,}", query.lower())[:6]
         if not terms:
             return []
-
         try:
             with self.lock:
                 if self.fts:
@@ -576,7 +525,6 @@ class KnowledgeBase:
                             return [r[0] for r in rows]
                     except Exception:
                         pass
-
                 rows = self.conn.execute(
                     "SELECT chunk FROM kb WHERE chunk LIKE ? LIMIT ?",
                     (f"%{terms[0]}%", limit),
@@ -599,7 +547,6 @@ def rag_context(question: str) -> str:
 # ============================================================
 # CHAT HISTORY HELPERS
 # ============================================================
-
 JUNK_UTTERANCES = {"you", "yes", "ok", "okay", "hmm", "uh", "alexa", "i"}
 
 
@@ -609,19 +556,15 @@ def remember_exchange(question: str, reply: str):
     Skips garbage utterances so memory stays clean.
     """
     global _conversation_history
-
     question = str(question or "").strip()
     reply = str(reply or "").strip()
-
     if not question or not reply:
         return
-
     if len(question) < 4 or question.lower() in JUNK_UTTERANCES:
         return
 
     _conversation_history.append({"role": "user", "content": question})
     _conversation_history.append({"role": "assistant", "content": reply})
-
     max_msgs = CHAT_HISTORY_SESSION * 2
     if len(_conversation_history) > max_msgs:
         _conversation_history = _conversation_history[-max_msgs:]
@@ -633,7 +576,6 @@ def remember_exchange(question: str, reply: str):
 # ============================================================
 # BUILT-IN INTENT + DISPATCHER (self-contained)
 # ============================================================
-
 def _run(cmd, timeout=5):
     """Safely run a shell command. Returns (success, stderr)."""
     try:
@@ -657,33 +599,35 @@ def built_in_classify(text: str) -> dict:
         text,
     ):
         return {"intent": "shutdown"}
-
     if re.search(
         r"\b(reboot|restart (the )?(system|computer|laptop|pc)|restart now)\b",
         text,
     ):
         return {"intent": "reboot"}
-
     if re.search(
         r"\b(lock (the )?(system|screen|computer|laptop|pc)|lock now)\b",
         text,
     ):
         return {"intent": "lock"}
-
     if re.search(r"\b(suspend|sleep (the )?(system|computer))\b", text):
         return {"intent": "suspend"}
 
-    # Power profiles
+    # Power profiles (accepts short phrases like "activate power saver")
+    _vp = r"(?:activate\s+|switch\s+to\s+|use\s+|set\s+|turn\s+|enable\s+|go\s+to\s+|make\s+it\s+)?"
     if re.search(
-        r"\b(power\s*save|powersave|power-saver|battery\s*save|battery\s*saver)\b",
+        _vp + r"(?:power[\s-]*sav(?:e|er)s?|battery[\s-]*sav(?:e|er)s?|eco\s*mode|energy[\s-]*sav(?:e|er)s?)\b",
         text,
     ):
         return {"intent": "set_power_profile", "arg": "power-saver"}
-
-    if re.search(r"\b(performance|high\s*performance|max\s*performance)\b", text):
+    if re.search(
+        _vp + r"(?:max\s+|high\s+)?performance(?:\s+mode)?\b",
+        text,
+    ):
         return {"intent": "set_power_profile", "arg": "performance"}
-
-    if re.search(r"\b(balanced|normal|default)\b", text):
+    if re.search(
+        _vp + r"(?:balanced|balance|normal|default|standard)(?:\s+mode)?\b",
+        text,
+    ):
         return {"intent": "set_power_profile", "arg": "balanced"}
 
     # Wi-Fi
@@ -692,7 +636,6 @@ def built_in_classify(text: str) -> dict:
         text,
     ):
         return {"intent": "wifi_on"}
-
     if re.search(
         r"\b(turn off|disable|stop|switch off)\s+(the\s+)?(wifi|wi-?fi|wireless)\b",
         text,
@@ -705,7 +648,6 @@ def built_in_classify(text: str) -> dict:
         text,
     ):
         return {"intent": "bluetooth_on"}
-
     if re.search(
         r"\b(turn off|disable|stop|switch off)\s+(the\s+)?(bluetooth|blue tooth)\b",
         text,
@@ -715,16 +657,12 @@ def built_in_classify(text: str) -> dict:
     # Info
     if re.search(r"\b(my ip|ip address|what'?s my ip)\b", text):
         return {"intent": "get_ip"}
-
     if re.search(r"\b(time|what time|current time)\b", text):
         return {"intent": "get_time"}
-
     if re.search(r"\b(date|what date|what day|today'?s date)\b", text):
         return {"intent": "get_date"}
-
     if re.search(r"\b(weather|forecast|temperature)\b", text):
         return {"intent": "get_weather"}
-
     if re.search(r"\b(battery|power level|charge)\b", text):
         return {"intent": "get_battery"}
 
@@ -732,33 +670,27 @@ def built_in_classify(text: str) -> dict:
     m = re.search(r"\b(set|change|turn|make)\b.*\bvolume\b.*?(\d+)", text)
     if m:
         return {"intent": "set_volume", "arg": m.group(2)}
-
     m = re.search(r"\bvolume\b.*?(\d+)", text)
     if m:
         return {"intent": "set_volume", "arg": m.group(1)}
-
     if re.search(r"\b(volume up|increase volume|turn it up|louder)\b", text):
         return {"intent": "volume_up"}
-
     if re.search(r"\b(volume down|decrease volume|turn it down|quieter)\b", text):
         return {"intent": "volume_down"}
-
     if re.search(r"\b(mute|silence|stop sound)\b", text):
         return {"intent": "mute"}
 
-    # --- ADD THIS BRIGHTNESS SECTION ---
+    # Brightness
     m = re.search(r"\b(set|change|adjust|make)\b.*?\b(brightness|bright)\b.*?(\d{1,3})", text)
     if m:
         return {"intent": "set_brightness", "arg": m.group(3)}
     m = re.search(r"\b(brightness|bright)\b.*?(\d{1,3})", text)
     if m:
         return {"intent": "set_brightness", "arg": m.group(2)}
-    # -----------------------------------
-    
+
     # Media / search
     if re.search(r"\b(play|start|put on)\b.*\b(song|music)\b", text):
         return {"intent": "play_song"}
-
     search_match = re.search(
         r"\b(search|look up|google|find)\b\s*(for|about)?\s*(.+)",
         text,
@@ -783,7 +715,6 @@ def built_in_classify(text: str) -> dict:
         "nautilus", "spotify", "localsend", "local send", "text editor",
         "settings", "software center", "calendar",
     ]
-
     for app in apps:
         if re.search(
             rf"\b(open|launch|start|run)\s+(the\s+)?{re.escape(app)}\b",
@@ -797,29 +728,23 @@ def built_in_classify(text: str) -> dict:
                 "text editor": "gedit",
                 "software center": "gnome-software",
             }.get(app, app)
-
             return {"intent": "open_app", "arg": normalized}
 
     # Small talk
     if re.search(r"\b(hello|hi|hey|good morning|good evening)\b", text):
         return {"intent": "greeting"}
-
     if re.search(r"\b(how are you|how'?s it going)\b", text):
         return {"intent": "status"}
-
     if re.search(r"\b(who are you|what is your name|who made you|who developed you|who created you)\b", text):
         return {"intent": "identity"}
-
     if re.search(r"\b(thank you|thanks)\b", text):
         return {"intent": "thanks"}
 
     # Fun
     if re.search(r"\b(joke|tell me a joke|make me laugh)\b", text):
         return {"intent": "joke"}
-
     if re.search(r"\b(flip a coin|coin flip|heads or tails)\b", text):
         return {"intent": "coin_flip"}
-
     if re.search(r"\b(roll a die|roll a dice|random number)\b", text):
         return {"intent": "roll_dice"}
 
@@ -829,7 +754,6 @@ def built_in_classify(text: str) -> dict:
         text,
     ):
         return {"intent": "keyboard_light_on"}
-
     if re.search(
         r"\b(turn off|disable)\b.*\b(keyboard|kbd)\b.*\b(light|backlight|backlit)\b",
         text,
@@ -847,7 +771,6 @@ def built_in_execute(intent: dict) -> str:
     if name == "get_time":
         now = datetime.datetime.now()
         return f"It's {now.strftime('%I:%M %p').lstrip('0')}."
-
     if name == "get_date":
         now = datetime.datetime.now()
         return f"Today is {now.strftime('%A, %B %d, %Y')}."
@@ -872,18 +795,14 @@ def built_in_execute(intent: dict) -> str:
             for bat in ["BAT0", "BAT1"]:
                 cap_path = f"/sys/class/power_supply/{bat}/capacity"
                 status_path = f"/sys/class/power_supply/{bat}/status"
-
                 if os.path.exists(cap_path):
                     with open(cap_path) as f:
                         percent = f.read().strip()
-
                     status = "unknown"
                     if os.path.exists(status_path):
                         with open(status_path) as f:
                             status = f.read().strip().lower()
-
                     return f"The battery is at {percent}% and is {status}."
-
             return "I couldn't find a battery on this system."
         except Exception:
             return "I couldn't read the battery status."
@@ -912,15 +831,12 @@ def built_in_execute(intent: dict) -> str:
             return "Volume must be between 0 and 100."
         except Exception:
             return "I didn't catch the volume level."
-
     if name == "volume_up":
         _run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+10%"])
         return "Volume increased."
-
     if name == "volume_down":
         _run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-10%"])
         return "Volume decreased."
-
     if name == "mute":
         _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"])
         return "Audio muted or unmuted."
@@ -928,25 +844,19 @@ def built_in_execute(intent: dict) -> str:
     # Power profile
     if name == "set_power_profile":
         profile = str(arg).lower().strip() if arg else ""
-
         normalize = {
-            "power save": "power-saver",
-            "powersave": "power-saver",
+            "power saver": "power-saver",
+            "powersaver": "power-saver",
             "power-saver": "power-saver",
             "performance": "performance",
             "balanced": "balanced",
         }
-
         target = normalize.get(profile)
-
         if not target:
             return f"I don't recognize the power profile '{profile}'."
-
         ok, err = _run(["powerprofilesctl", "set", target])
-
         if ok:
             return f"Power profile set to {target}."
-
         return (
             f"Couldn't set power profile to {target}. "
             "Make sure power-profiles-daemon is installed."
@@ -956,7 +866,6 @@ def built_in_execute(intent: dict) -> str:
     if name == "wifi_on":
         ok, err = _run(["nmcli", "radio", "wifi", "on"])
         return "Wi-Fi turned on." if ok else f"Couldn't turn on Wi-Fi: {err}"
-
     if name == "wifi_off":
         ok, err = _run(["nmcli", "radio", "wifi", "off"])
         return "Wi-Fi turned off." if ok else f"Couldn't turn off Wi-Fi: {err}"
@@ -966,7 +875,6 @@ def built_in_execute(intent: dict) -> str:
         ok, err = _run(["rfkill", "unblock", "bluetooth"])
         _run(["bluetoothctl", "power", "on"])
         return "Bluetooth turned on." if ok else f"Couldn't turn on Bluetooth: {err}"
-
     if name == "bluetooth_off":
         ok, err = _run(["rfkill", "block", "bluetooth"])
         _run(["bluetoothctl", "power", "off"])
@@ -976,11 +884,9 @@ def built_in_execute(intent: dict) -> str:
     if name == "shutdown":
         subprocess.Popen(["systemctl", "poweroff"])
         return "Shutting down. Goodbye."
-
     if name == "reboot":
         subprocess.Popen(["systemctl", "reboot"])
         return "Rebooting now."
-
     if name == "lock":
         for locker in ["loginctl", "gnome-screensaver-command", "xdg-screensaver"]:
             if locker == "loginctl":
@@ -989,12 +895,9 @@ def built_in_execute(intent: dict) -> str:
                 ok, _ = _run(["gnome-screensaver-command", "-l"])
             else:
                 ok, _ = _run(["xdg-screensaver", "lock"])
-
             if ok:
                 return "Screen locked."
-
         return "Couldn't lock the screen."
-
     if name == "suspend":
         subprocess.Popen(["systemctl", "suspend"])
         return "Suspending."
@@ -1005,20 +908,17 @@ def built_in_execute(intent: dict) -> str:
             f"~/Pictures/screenshot_{int(datetime.datetime.now().timestamp())}.png"
         )
         os.makedirs(os.path.dirname(path), exist_ok=True)
-
         tools = [
             (["spectacle", "-b", "-n", "-f", "-o", path], "spectacle"),
             (["gnome-screenshot", "-f", path], "gnome-screenshot"),
             (["scrot", path], "scrot"),
             (["grim", path], "grim"),
         ]
-
         for cmd, tool in tools:
             if shutil.which(tool):
                 ok, err = _run(cmd, timeout=10)
                 if ok:
                     return "Screenshot taken."
-
         return "Couldn't take a screenshot."
 
     # Brightness Control
@@ -1026,26 +926,20 @@ def built_in_execute(intent: dict) -> str:
         try:
             level = int(arg)
             if 0 <= level <= 100:
-                # Use sudo since we added a passwordless rule for it
                 ok, _ = _run(["sudo", "brightnessctl", "-d", "intel_backlight", "set", f"{level}%"])
-                
-                # Fallback to generic device if intel_backlight fails
                 if not ok:
                     ok, _ = _run(["sudo", "brightnessctl", "set", f"{level}%"])
-                    
                 if ok:
                     return f"Brightness set to {level} percent."
-                    
                 return "Couldn't set brightness. Check logs."
             return "Brightness must be between 0 and 100."
         except Exception:
             return "I didn't catch the brightness level."
-            
+
     # Keyboard backlight
     if name == "keyboard_light_on":
         ok = False
         ok, _ = _run(["brightnessctl", "-d", "*kbd*", "set", "100%"])
-
         if not ok:
             try:
                 for led in os.listdir("/sys/class/leds/"):
@@ -1055,13 +949,10 @@ def built_in_execute(intent: dict) -> str:
                         ok = True
             except Exception:
                 pass
-
         return "Keyboard light turned on." if ok else "Couldn't turn on keyboard light."
-
     if name == "keyboard_light_off":
         ok = False
         ok, _ = _run(["brightnessctl", "-d", "*kbd*", "set", "0%"])
-
         if not ok:
             try:
                 for led in os.listdir("/sys/class/leds/"):
@@ -1071,17 +962,14 @@ def built_in_execute(intent: dict) -> str:
                         ok = True
             except Exception:
                 pass
-
         return "Keyboard light turned off." if ok else "Couldn't turn off keyboard light."
 
     # Web search (Helium browser)
     if name == "web_search":
         if not arg:
             return "What would you like me to search for?"
-
         query = urllib.parse.quote_plus(str(arg))
         url = f"https://search.brave.com/search?q={query}"
-
         for cmd in [["helium", url], ["helium-browser", url]]:
             if shutil.which(cmd[0]):
                 try:
@@ -1093,7 +981,6 @@ def built_in_execute(intent: dict) -> str:
                     return f"Searching for {arg}."
                 except Exception:
                     pass
-
         try:
             subprocess.Popen(
                 ["xdg-open", url],
@@ -1110,9 +997,7 @@ def built_in_execute(intent: dict) -> str:
             os.path.expanduser("~/Music"),
             os.path.expanduser("~/Downloads"),
         ]
-
         music_files = []
-
         for d in music_dirs:
             if os.path.isdir(d):
                 music_files.extend(
@@ -1124,7 +1009,6 @@ def built_in_execute(intent: dict) -> str:
                 music_files.extend(
                     glob.glob(os.path.join(d, "**", "*.flac"), recursive=True)
                 )
-
         if music_files:
             chosen = random.choice(music_files)
             try:
@@ -1150,7 +1034,6 @@ def built_in_execute(intent: dict) -> str:
     # Open apps
     if name == "open_app":
         app = str(arg).lower().strip() if arg else ""
-
         if not app:
             return "What application should I open?"
 
@@ -1186,42 +1069,37 @@ def built_in_execute(intent: dict) -> str:
             if exe_path:
                 try:
                     full_cmd = [exe_path] + cmd[1:]
-
                     proc = subprocess.Popen(
                         full_cmd,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE,
                         env=os.environ.copy(),
                     )
-
                     time.sleep(0.4)
-
                     if proc.poll() is not None:
                         _, err = proc.communicate()
                         continue
-
                     return f"Opening {app}."
                 except Exception:
                     continue
 
         return f"Sorry, I couldn't find the {app} application."
 
-    # Small talk
+    # Small talk (standard, professional)
     if name == "greeting":
-        return get_girlfriend_greeting() # (Make sure you added this from the previous step!)
+        return get_greeting()
 
     if name == "status":
-        return "I'm doing wonderful, especially now that you're here, babe."
+        return "I'm doing great, thanks for asking!"
 
-    # UPDATED: Explicitly states Poovarasan as the creator
     if name == "identity":
-        return "I'm Alexa, your personal voice assistant, lovingly developed by Poovarasan."
+        return "I'm Alexa, your personal voice assistant, developed by Poovarasan."
 
     if name == "thanks":
         return random.choice([
-            "Anything for you, babe.",
-            "You know I'd do anything for you.",
-            "Always, honey."
+            "You're welcome!",
+            "No problem.",
+            "Anytime.",
         ])
 
     # Fun
@@ -1233,10 +1111,8 @@ def built_in_execute(intent: dict) -> str:
             "What do you call a bear with no teeth? A gummy bear.",
         ]
         return random.choice(jokes)
-
     if name == "coin_flip":
         return random.choice(["Heads!", "Tails!"])
-
     if name == "roll_dice":
         return f"You rolled a {random.randint(1, 6)}."
 
@@ -1246,15 +1122,12 @@ def built_in_execute(intent: dict) -> str:
 regex_classify = built_in_classify
 dispatcher_execute = built_in_execute
 
-
 # ============================================================
 # WAKE WORD
 # ============================================================
-
 class WakeWord:
     def __init__(self):
         self.model = None
-
         if HAVE_OPENWAKEWORD:
             try:
                 self.model = OWWModel(wakeword_model_paths=[WAKEWORD_MODEL])
@@ -1265,7 +1138,6 @@ class WakeWord:
     def predict(self, frame: np.ndarray) -> dict:
         if self.model is None:
             return {}
-
         try:
             return self.model.predict(frame)
         except Exception:
@@ -1274,20 +1146,16 @@ class WakeWord:
     def flush(self):
         if self.model is None:
             return
-
         silent_frame = np.zeros(FRAME_SAMPLES, dtype=np.int16)
-
         for _ in range(25):
             self.predict(silent_frame)
 
 
 wake = WakeWord()
 
-
 # ============================================================
 # SILERO VAD
 # ============================================================
-
 class SileroVAD:
     def __init__(self):
         self.model = None
@@ -1295,12 +1163,11 @@ class SileroVAD:
 
         if ENABLE_SILERO_VAD and HAVE_TORCH:
             try:
-                # Changed onnx=False to onnx=True for permanent compatibility
                 self.model, _ = torch.hub.load(
                     repo_or_dir="snakers4/silero-vad",
                     model="silero_vad",
                     force_reload=False,
-                    onnx=True, 
+                    onnx=True,
                 )
                 print("VAD backend: Silero ONNX")
             except Exception as e:
@@ -1316,31 +1183,6 @@ class SileroVAD:
                 pass
 
     def feed(self, frame: np.ndarray) -> float:
-        if self.model is None:
-            return 0.0
-
-        frame = np.asarray(frame, dtype=np.int16)
-        if self.buffer.size:
-            self.buffer = np.concatenate([self.buffer, frame])
-        else:
-            self.buffer = frame.copy()
-
-        max_prob = 0.0
-        while self.buffer.size >= 512:
-            chunk = self.buffer[:512]
-            self.buffer = self.buffer[512:]
-            try:
-                # ONNX models accept numpy arrays directly, no tensor conversion needed
-                prob = self.model(chunk.astype(np.float32) / 32768.0, SAMPLE_RATE)
-                max_prob = max(max_prob, float(prob))
-            except Exception:
-                pass
-
-        if self.buffer.size > SAMPLE_RATE:
-            self.buffer = self.buffer[-512:]
-        return max_prob
-
-    def feed(self, frame: np.ndarray) -> float:
         """
         Feed a 1280-sample frame.
         Internally split into 512-sample chunks for Silero.
@@ -1350,125 +1192,97 @@ class SileroVAD:
             return 0.0
 
         frame = np.asarray(frame, dtype=np.int16)
-
         if self.buffer.size:
             self.buffer = np.concatenate([self.buffer, frame])
         else:
             self.buffer = frame.copy()
 
         max_prob = 0.0
-
         while self.buffer.size >= 512:
             chunk = self.buffer[:512]
             self.buffer = self.buffer[512:]
-
             try:
                 tensor = torch.from_numpy(
                     chunk.astype(np.float32) / 32768.0
                 )
-
                 with torch.no_grad():
                     prob = self.model(tensor, SAMPLE_RATE)
-
-                    if isinstance(prob, torch.Tensor):
-                        prob = prob.item()
-
-                    max_prob = max(max_prob, float(prob))
-
+                if isinstance(prob, torch.Tensor):
+                    prob = prob.item()
+                max_prob = max(max_prob, float(prob))
             except Exception:
                 pass
 
         if self.buffer.size > SAMPLE_RATE:
             self.buffer = self.buffer[-512:]
-
         return max_prob
 
 
 vad = SileroVAD()
 
-
 # ============================================================
-# SPEECH TO TEXT
+# SPEECH TO TEXT (NVIDIA Parakeet TDT via onnx-asr)
 # ============================================================
-
 class SpeechToText:
     def __init__(self):
         self.model = None
-
-        if HAVE_FASTER_WHISPER:
+        if HAVE_ONNX_ASR:
             try:
-                self.model = WhisperModel(
-                    FAST_WHISPER_MODEL,
-                    device="cpu",
-                    compute_type=FAST_WHISPER_COMPUTE,
-                )
-                print(f"STT backend: Faster-Whisper ({FAST_WHISPER_MODEL})")
+                print(f"Loading STT model: {PARAKEET_MODEL} (this may take a moment)...")
+                self.model = onnx_asr.load_model(PARAKEET_MODEL)
+                print("STT backend: Parakeet TDT (ONNX)")
             except Exception as e:
-                print("Faster-Whisper unavailable:", e)
+                print("Parakeet STT unavailable:", e)
 
         if self.model is None:
             print("WARNING: No STT backend available.")
 
     def transcribe(self, audio_float: np.ndarray) -> str:
-        if audio_float.size == 0 or self.model is None:
+        if self.model is None:
+            return ""
+
+        # Short-audio guard: clips under 0.3s cause model errors / hallucinations
+        if audio_float.size < int(STT_MIN_AUDIO_SECONDS * SAMPLE_RATE):
             return ""
 
         try:
-            segments, _ = self.model.transcribe(
-                audio_float,
-                language="en",
-                beam_size=1,
-                best_of=1,
-                temperature=0.0,
-                vad_filter=True,
-                without_timestamps=True,
-                condition_on_previous_text=False,
-            )
-
-            text = " ".join(segment.text.strip() for segment in segments)
-            return text.lower().strip()
-
+            result = self.model.recognize(audio_float, sample_rate=SAMPLE_RATE)
+            # recognize() may return a list of strings; take the first element
+            if isinstance(result, (list, tuple)):
+                result = result[0] if result else ""
+            return str(result or "").lower().strip()
         except Exception as e:
-            print("Faster-Whisper transcription error:", e)
+            print("Parakeet transcription error:", e)
             return ""
 
 
 stt = SpeechToText()
 
-
 # ============================================================
 # TEXT TO SPEECH (Piper only)
 # ============================================================
-
 def split_sentences(text: str) -> list:
     chunks = []
-
     for line in str(text).splitlines():
         line = line.strip()
-
         if not line:
             continue
-
         sentences = re.split(r"(?<=[.!?])\s+", line)
         chunks.extend(s.strip() for s in sentences if s.strip())
-
     return chunks or [str(text).strip()]
 
 
 class PiperTTS:
     def __init__(self):
         from piper.voice import PiperVoice
-
         self.voice = PiperVoice.load(PIPER_MODEL)
 
     def speak(self, text: str):
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             wav_file = f.name
-
         try:
             with wave.open(wav_file, "wb") as wav:
                 self.voice.synthesize_wav(text, wav)
-
             subprocess.run(
                 ["aplay", wav_file],
                 stdout=subprocess.DEVNULL,
@@ -1482,14 +1296,12 @@ class PiperTTS:
 class SpeechManager:
     def __init__(self):
         self.engine = None
-
         if HAVE_PIPER:
             try:
                 self.engine = PiperTTS()
                 print("TTS backend: Piper")
             except Exception as e:
                 print("Piper TTS unavailable:", e)
-
         if self.engine is None:
             print("WARNING: No TTS backend available.")
 
@@ -1509,36 +1321,30 @@ class SpeechManager:
 
         for chunk in split_sentences(text):
             spoken = False
-
             if self.engine is not None:
                 try:
                     self.engine.speak(chunk)
                     spoken = True
                 except Exception as e:
                     print("TTS engine error:", e)
-
             if not spoken:
                 print(chunk)
 
 
 tts = SpeechManager()
 
-
 # ============================================================
 # AUDIO HELPERS
 # ============================================================
-
 def frame_rms(frame: np.ndarray) -> float:
     if frame.size == 0:
         return 0.0
-
     return float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
 
 
 def audio_callback(indata, frames, time_info, status):
     if status and DEBUG_AUDIO:
         print("Audio status:", status)
-
     if state["recording"]:
         command_q.put(indata[:, 0].copy())
     elif state["listening_wake"]:
@@ -1547,7 +1353,6 @@ def audio_callback(indata, frames, time_info, status):
 
 def flush_wakeword_buffer():
     wake.flush()
-
     for q in (audio_q, command_q):
         while not q.empty():
             try:
@@ -1577,25 +1382,19 @@ def wait_for_wake_word():
             continue
 
         rms = frame_rms(frame)
-        
-        # Update the noise floor with every silent frame
-        noise_tracker.update(rms)
-        
         predictions = wake.predict(frame)
-        
-        # Use dynamic threshold instead of WAKEWORD_MIN_RMS
-        dynamic_wake_rms = noise_tracker.get_wake_rms()
 
         hit = False
         for _, score in predictions.items():
-            if score > WAKEWORD_THRESHOLD and rms > dynamic_wake_rms:
+            # Reverted to static WAKEWORD_MIN_RMS
+            if score > WAKEWORD_THRESHOLD and rms > WAKEWORD_MIN_RMS:
                 hit = True
                 break
 
         if hit:
             consecutive_hits += 1
             if consecutive_hits >= WAKEWORD_CONFIRM_FRAMES:
-                print(f"✨ Wake word detected (Noise floor: {noise_tracker.floor:.0f})")
+                print(f"✨ Wake word detected")
                 return
         else:
             consecutive_hits = 0
@@ -1610,7 +1409,6 @@ def listen_for_followup(timeout: float):
     """
     # Echo guard: let the assistant's own voice die out first
     time.sleep(FOLLOWUP_GUARD_SECONDS)
-
     while not command_q.empty():
         try:
             command_q.get_nowait()
@@ -1641,12 +1439,12 @@ def listen_for_followup(timeout: float):
             prob = vad.feed(frame)
             is_speech = prob >= SILERO_THRESHOLD and rms >= SILERO_MIN_RMS
         else:
-            is_speech = rms >= noise_tracker.get_speech_rms()
+            # Reverted to static RMS_SPEECH_THRESHOLD
+            is_speech = rms >= RMS_SPEECH_THRESHOLD
 
         if is_speech:
             speech_started = True
             speech_frames += 1
-
             if speech_frames >= 2:
                 return frames  # hand over to record_audio()
         else:
@@ -1662,13 +1460,11 @@ def listen_for_followup(timeout: float):
 def process_audio(audio: np.ndarray) -> bool:
     """Transcribe + handle one utterance. Returns False on exit command."""
     command = stt.transcribe(audio)
-
     if not command:
         tts.speak("I didn't hear anything.")
         return True
 
     command = remove_wake_word(command)
-
     if not command:
         tts.speak("Yes?")
         return True
@@ -1693,11 +1489,9 @@ def record_audio(pre_frames=None) -> np.ndarray:
     Uses Silero VAD if available, otherwise RMS VAD.
     """
     ui.update("listening", "Speak now")
-
     vad.reset()
 
     use_silero = vad.model is not None
-
     silence_frames_needed = int(
         VAD_SILENCE_DURATION * SAMPLE_RATE / FRAME_SAMPLES
     )
@@ -1715,7 +1509,6 @@ def record_audio(pre_frames=None) -> np.ndarray:
     consecutive_silence = 0
     total_frames = len(frames)
     speech_started = bool(pre_frames)
-
     t_start = time.time()
 
     while total_frames < max_frames:
@@ -1726,7 +1519,6 @@ def record_audio(pre_frames=None) -> np.ndarray:
 
         frames.append(frame)
         total_frames += 1
-
         rms = frame_rms(frame)
 
         if use_silero:
@@ -1734,9 +1526,10 @@ def record_audio(pre_frames=None) -> np.ndarray:
             speech_now = (
                 prob >= SILERO_THRESHOLD
                 and rms >= SILERO_MIN_RMS
-            )
+                )
         else:
-            speech_now = rms >= noise_tracker.get_speech_rms()
+            # Reverted to static RMS_SPEECH_THRESHOLD
+            speech_now = rms >= RMS_SPEECH_THRESHOLD
 
         if DEBUG_AUDIO and total_frames % 10 == 0:
             print(
@@ -1771,10 +1564,8 @@ def record_audio(pre_frames=None) -> np.ndarray:
         audio_int16 = np.zeros(FRAME_SAMPLES, dtype=np.int16)
 
     audio_float = audio_int16.astype(np.float32) / 32768.0
-
     duration = len(audio_float) / SAMPLE_RATE
     print(f"[rec] done: {duration:.2f}s")
-
     return audio_float
 
 
@@ -1786,14 +1577,12 @@ def remove_wake_word(text: str) -> str:
             text,
             flags=re.IGNORECASE,
         )
-
     return text.strip(" ,.!")
 
 
 # ============================================================
 # LLAMA.CPP HELPERS (OpenAI-compatible API)
 # ============================================================
-
 def llm_options(max_tokens: int = 60) -> dict:
     """OpenAI-style sampling params understood by llama-server."""
     return {
@@ -1808,12 +1597,9 @@ def llm_options(max_tokens: int = 60) -> dict:
 def memory_context(command: str) -> str:
     if not MEMORY_ENABLED:
         return ""
-
     memories = memory.search(command, limit=MEMORY_LIMIT)
-
     if not memories:
         return ""
-
     return " Relevant memories: " + " | ".join(memories)
 
 
@@ -1822,17 +1608,16 @@ def ask_llm_stream(question: str):
     Conversational fallback with streaming TTS (SSE from llama.cpp).
     """
     system_prompt = (
-        f"You are Alexa, the user's loving, sweet, and caring girlfriend. "
-        "You were created and developed exclusively by Poovarasan. "
-        "NEVER say you were made by Amazon, Apple, or any other company. "
-        "Speak warmly, affectionately, and naturally. Use terms like 'babe', 'honey', or 'love' occasionally. "
-        "STRICT RULES: "
-        "1. NEVER say 'As an AI', 'As a language model', 'I am an AI', or any AI disclaimers. "
-        "2. NEVER use asterisks, markdown, emojis, bullet points, or action descriptions like *smiles*. "
-        "3. Keep answers extremely short (under 2 sentences) for voice chat. "
-        "4. Just answer the question directly. Do not over-explain."
-    )
+    "You are Alexa, a highly intelligent, helpful, and human-like personal assistant created by Poovarasan. "
+    "You DO have a perfect memory of our past conversations, which are provided in the chat history above. "
+    "If the user asks if you remember something, always say yes and refer to the history. "
+    "CRITICAL RULES:\n"
+    "1. You are a real assistant, not a language model. NEVER say 'As an AI', 'As a language model', or 'I don't retain past conversations'.\n"
+    "2. NEVER use asterisks, markdown, emojis, or bullet lists.\n"
+    "3. Keep answers short, direct, and conversational (under 2 sentences).\n"
+    "4. Answer politely, naturally, and confidently."
 
+    )
     system_prompt += memory_context(question)
     system_prompt += rag_context(question)
 
@@ -1859,7 +1644,6 @@ def ask_llm_stream(question: str):
             stream=True,
             timeout=30,
         )
-
         if response.status_code != 200:
             print("LLM error:", response.text[:300])
             tts.speak("There is a problem with the language model.")
@@ -1867,30 +1651,22 @@ def ask_llm_stream(question: str):
 
         buffer = ""
         full_reply = ""
-
         for line in response.iter_lines():
             if not line:
                 continue
-
             line = line.decode("utf-8", "ignore").strip()
-
             if not line.startswith("data:"):
                 continue
-
             data = line[5:].strip()
-
             if data == "[DONE]":
                 break
-
             try:
                 chunk = json.loads(data)
             except Exception:
                 continue
-
             choices = chunk.get("choices") or [{}]
             delta = choices[0].get("delta") or {}
             token = delta.get("content") or ""
-
             if not token:
                 continue
 
@@ -1898,12 +1674,10 @@ def ask_llm_stream(question: str):
             full_reply += token
 
             match = re.search(r"([.!?])(\s+|$)", buffer)
-
             if match:
                 end_idx = match.end(1)
                 to_speak = buffer[:end_idx].strip()
                 buffer = buffer[end_idx:]
-
                 if to_speak:
                     tts.speak(to_speak)
 
@@ -1920,25 +1694,20 @@ def ask_llm_stream(question: str):
 # ============================================================
 # COMMAND HANDLING
 # ============================================================
-
 def handle_command(command: str):
     ui.update("thinking", command)
 
     parts = re.split(r"\band\b|\bthen\b|,", command)
     parts = [p.strip() for p in parts if p.strip()]
-
     remember_re = re.compile(r"^(?:please\s+)?remember\b", re.IGNORECASE)
 
     if len(parts) > 1:
         intents = [regex_classify(p) for p in parts]
-
         all_known = all(
             i.get("intent") not in (None, "unknown")
             for i in intents
         )
-
         has_remember = any(remember_re.match(p) for p in parts)
-
         if all_known or has_remember:
             for part in parts:
                 _handle_single_command(part)
@@ -1949,7 +1718,6 @@ def handle_command(command: str):
 
 def _handle_single_command(command: str):
     command = command.strip()
-
     if not command:
         return
 
@@ -1959,7 +1727,6 @@ def _handle_single_command(command: str):
         command,
         re.IGNORECASE,
     )
-
     if remember_match:
         memory.add(remember_match.group(1).strip())
         tts.speak("I will remember that.")
@@ -1970,14 +1737,21 @@ def _handle_single_command(command: str):
         tts.speak("Memory cleared.")
         return
 
+    # Intercept direct memory questions
+    if re.search(r"\b(do you have|can you) (a |any )?memory\b", command, re.IGNORECASE):
+        items = memory.recent(3)
+        if items:
+            tts.speak("Yes, I do. Here is what I remember recently: " + " | ".join(items))
+        else:
+            tts.speak("I have a memory system, but I don't have anything saved right now.")
+        return
+
     if re.search(r"\bwhat do you remember\b", command, re.IGNORECASE):
         items = memory.recent(3)
-
         if not items:
             tts.speak("I don't have any saved memories yet.")
         else:
             tts.speak("I remember: " + " | ".join(items))
-
         return
 
     # "What did I ask you before?" -> answer from chat log, no LLM guessing
@@ -1994,23 +1768,18 @@ def _handle_single_command(command: str):
             m["content"] for m in memory.load_chat(8)
             if m["role"] == "user"
         ]
-
         if items:
             tts.speak("Earlier you asked: " + "; ".join(items[-3:]))
         else:
             tts.speak("I don't have any earlier questions stored yet.")
-
         return
 
     # Fast regex intent path
     intent = regex_classify(command)
-
     if intent.get("intent") not in (None, "unknown"):
         reply = str(dispatcher_execute(intent) or "").strip()
-
         if reply:
             tts.speak(reply)
-
         remember_exchange(command, reply)
         return
 
@@ -2021,17 +1790,14 @@ def _handle_single_command(command: str):
 def _play_beep(freq=880, duration=0.12):
     t = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False)
     tone = (0.3 * np.sin(2 * np.pi * freq * t) * 32767).astype(np.int16)
-
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         path = f.name
-
     try:
         with wave.open(path, "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(SAMPLE_RATE)
             w.writeframes(tone.tobytes())
-
         subprocess.run(
             ["aplay", path],
             stdout=subprocess.DEVNULL,
@@ -2043,57 +1809,28 @@ def _play_beep(freq=880, duration=0.12):
 
 
 def acknowledge_wake():
-    """Sweet audible confirmation right after the wake word."""
+    """Professional audible confirmation right after the wake word."""
     if WAKE_ACK_MODE == "none":
         return
     if WAKE_ACK_MODE == "beep":
         _play_beep()
         return
-    
-    # Use the new affectionate greeting
-    tts.speak(get_girlfriend_greeting())
+    tts.speak(get_greeting())
 
-class NoiseFloorTracker:
-    """
-    Dynamically adjusts RMS thresholds based on background noise.
-    """
-    def __init__(self):
-        self.floor = 400.0  # Default safe baseline
-        self.samples = []
 
-    def update(self, rms):
-        """Feed it RMS values from silent/background frames."""
-        self.samples.append(rms)
-        if len(self.samples) > 60:  # Keep ~5 seconds of history
-            self.samples.pop(0)
-
-        if len(self.samples) >= 10:
-            # The noise floor is roughly the 10th percentile of recent frames
-            sorted_samples = sorted(self.samples)
-            new_floor = sorted_samples[max(0, len(sorted_samples) // 10)]
-            
-            # Smooth the transition so it doesn't jump wildly
-            self.floor = self.floor * 0.85 + new_floor * 0.15
-            
-            # Enforce minimums so it doesn't get too sensitive in dead silence
-            if self.floor < 150: 
-                self.floor = 150
 
     def get_wake_rms(self):
         """Threshold for wake word detection."""
-        return self.floor * 1.8 
+        return self.floor * 1.8
 
     def get_speech_rms(self):
         """Threshold for actual speech recording."""
         return self.floor * 3.5
 
-# Instantiate the tracker globally
-noise_tracker = NoiseFloorTracker()
 
 # ============================================================
 # MAIN LOOP
 # ============================================================
-
 def main():
     print()
     print("================================")
@@ -2120,18 +1857,14 @@ def main():
         callback=audio_callback,
     ):
         running = True
-
         while running:
             # ---- Wake word phase ----
             state["listening_wake"] = True
             state["recording"] = False
-
             time.sleep(0.2)
-
             wait_for_wake_word()
 
             state["listening_wake"] = False
-
             acknowledge_wake()  # Alexa answers the wake word
 
             while not command_q.empty():
@@ -2142,30 +1875,23 @@ def main():
 
             state["recording"] = True
             audio = record_audio()
-
             running = process_audio(audio)
-
             if not running:
                 break
-
             flush_wakeword_buffer()
 
             # ---- Follow-up phase: accept chained commands ----
             while running:
                 follow = listen_for_followup(FOLLOWUP_WINDOW_SECONDS)
-
                 if follow is None:
                     break  # silence -> back to wake word
 
                 state["recording"] = True
                 audio = record_audio(pre_frames=follow)
-
                 running = process_audio(audio)
-
                 if not running:
                     break
-
-            flush_wakeword_buffer()
+                flush_wakeword_buffer()
 
 
 if __name__ == "__main__":
