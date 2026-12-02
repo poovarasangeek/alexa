@@ -44,6 +44,8 @@ import warnings
 import urllib.parse
 import urllib.request
 
+import onnxruntime as ort
+
 import numpy as np
 import requests
 import sounddevice as sd
@@ -173,13 +175,6 @@ state = {
 # ============================================================
 # OPTIONAL IMPORT FLAGS
 # ============================================================
-HAVE_TORCH = False
-if ENABLE_SILERO_VAD:
-    try:
-        import torch
-        HAVE_TORCH = True
-    except Exception:
-        HAVE_TORCH = False
 
 HAVE_ONNX_ASR = False
 try:
@@ -1156,20 +1151,30 @@ wake = WakeWord()
 # ============================================================
 # SILERO VAD
 # ============================================================
+
 class SileroVAD:
     def __init__(self):
         self.model = None
         self.buffer = np.empty(0, dtype=np.int16)
 
-        if ENABLE_SILERO_VAD and HAVE_TORCH:
+        if ENABLE_SILERO_VAD:
             try:
-                self.model, _ = torch.hub.load(
-                    repo_or_dir="snakers4/silero-vad",
-                    model="silero_vad",
-                    force_reload=False,
-                    onnx=True,
-                )
-                print("VAD backend: Silero ONNX")
+                import onnxruntime as ort
+                import urllib.request
+                import os
+                
+                model_path = os.path.expanduser("~/.cache/silero_vad.onnx")
+                if not os.path.exists(model_path):
+                    print("Downloading Silero VAD ONNX model...")
+                    url = "https://github.com/snakers4/silero-vad/raw/refs/tags/v4.0/files/silero_vad.onnx"
+                    urllib.request.urlretrieve(url, model_path)
+                
+                opts = ort.SessionOptions()
+                opts.inter_op_num_threads = 1
+                opts.intra_op_num_threads = 1
+                self.model = ort.InferenceSession(model_path, sess_options=opts)
+                self.reset()
+                print("VAD backend: Silero ONNX (Lightweight)")
             except Exception as e:
                 print("Silero VAD unavailable, falling back to RMS VAD:", e)
                 self.model = None
@@ -1177,17 +1182,11 @@ class SileroVAD:
     def reset(self):
         self.buffer = np.empty(0, dtype=np.int16)
         if self.model is not None:
-            try:
-                self.model.reset_states()
-            except Exception:
-                pass
+            self._h = np.zeros((2, 1, 64), dtype=np.float32)
+            self._c = np.zeros((2, 1, 64), dtype=np.float32)
+            self._context = np.zeros((1, 64), dtype=np.float32)
 
     def feed(self, frame: np.ndarray) -> float:
-        """
-        Feed a 1280-sample frame.
-        Internally split into 512-sample chunks for Silero.
-        Returns max speech probability for this frame.
-        """
         if self.model is None:
             return 0.0
 
@@ -1202,13 +1201,21 @@ class SileroVAD:
             chunk = self.buffer[:512]
             self.buffer = self.buffer[512:]
             try:
-                tensor = torch.from_numpy(
-                    chunk.astype(np.float32) / 32768.0
-                )
-                with torch.no_grad():
-                    prob = self.model(tensor, SAMPLE_RATE)
-                if isinstance(prob, torch.Tensor):
-                    prob = prob.item()
+                audio_float = chunk.astype(np.float32) / 32768.0
+                audio_with_context = np.concatenate([self._context[0], audio_float]).reshape(1, -1)
+                
+                ort_inputs = {
+                    'input': audio_with_context,
+                    'sr': np.array(SAMPLE_RATE, dtype=np.int64),
+                    'h': self._h,
+                    'c': self._c
+                }
+                ort_outs = self.model.run(None, ort_inputs)
+                
+                prob = ort_outs[0][0][0]
+                self._h, self._c = ort_outs[1], ort_outs[2]
+                self._context = np.array([audio_with_context[0, -64:]], dtype=np.float32)
+                
                 max_prob = max(max_prob, float(prob))
             except Exception:
                 pass
@@ -1816,16 +1823,6 @@ def acknowledge_wake():
         _play_beep()
         return
     tts.speak(get_greeting())
-
-
-
-    def get_wake_rms(self):
-        """Threshold for wake word detection."""
-        return self.floor * 1.8
-
-    def get_speech_rms(self):
-        """Threshold for actual speech recording."""
-        return self.floor * 3.5
 
 
 # ============================================================
